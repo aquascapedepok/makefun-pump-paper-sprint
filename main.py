@@ -1,10 +1,8 @@
-"""Final hybrid bot for the pump.fun paper replay.
+"""Hybrid core/filler bot for the pump.fun paper replay (Wowo, QC revision).
 
-Protocol terms used here: hello, batch, orders, slot.
-Revision from v2: early sniping lost after the two-slot latency, so size is
-concentrated in older coins with sustained buyer flow. Small early trades
-are kept only to reach the distinct-mint guardrail, with two position slots
-reserved for the sustained-flow trades.
+Protocol terms: hello, batch, orders, slot. Deterministic, stdlib only.
+Core trades wait for older coins with broad sustained buyer flow; small
+filler trades exist only to reach the distinct-mint guardrail.
 """
 
 import os
@@ -14,37 +12,51 @@ from collections import deque
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot  # noqa: E402
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
-MAX_ENTRY_AGE_SLOTS = 25
-MIN_REAL_RESERVE = 25 * SOL // 10
-MAX_REAL_RESERVE = 10 * SOL
-MAX_ENTRY_MULTIPLE = 1.65
-MAX_SELL_SHARE = 0.08
-CORE_STAKE = 18 * SOL // 100
-FILLER_STAKE = 2 * SOL // 100
-MIN_STAKE = SOL // 100
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
+
+# Entry windows and reserve bands, in slots and lamports.
+FILLER_MAX_AGE = 25
+FILLER_MIN_RESERVE = 25 * LAMPORTS // 10
+FILLER_MAX_RESERVE = 10 * LAMPORTS
+CORE_MIN_AGE = 7500
+CORE_MIN_RESERVE = 10 * LAMPORTS
+CORE_MAX_RESERVE = 60 * LAMPORTS
+FLOW_WINDOW = 2250
+HISTORY_WINDOW = 7500
+
+# Stakes and risk caps.
+CORE_STAKE = 18 * LAMPORTS // 100
+FILLER_STAKE = 2 * LAMPORTS // 100
+MIN_STAKE = LAMPORTS // 100
+LOSS_BUDGET = 35 * LAMPORTS // 100
+GUARDRAIL_TARGET = 22
+FILLER_COMMIT_CAP = 3
+
+# Exit rules.
 STOP_RATIO = 0.82
-TRAIL_ACTIVATE = 1.30
-TRAIL_RATIO = 0.85
-SOFT_TIME_STOP_SLOTS = 1500
+TRAIL_ARM = 1.30
+TRAIL_KEEP = 0.85
+PARTIAL_AT = 1.60
+PARTIAL_KEEP = 0.70
+SOFT_STOP_SLOTS = 1500
 MAX_HOLD_SLOTS = 9000
-MAX_TOTAL_LOSS = 35 * SOL // 100
+COOLDOWN_SLOTS = 375
 
-coins = {}
-entered = set()
-position_meta = {}
-closed_pnl = {}
-loss_streak = 0
-cooldown_until = -1
+market = {}
+tried = set()
+open_meta = {}
+finished = {}
+loss_run = 0
+rest_until = -1
 
 
-def curve_price(curve):
+def spot_price(curve):
     if curve.virtual_token_reserves <= 0:
         return 0.0
     return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
 
-def sell_value(state, mint, tokens):
+def net_sell_quote(state, mint, tokens):
     curve = state.curves.get(mint)
     if curve is None or tokens <= 0:
         return 0
@@ -52,289 +64,263 @@ def sell_value(state, mint, tokens):
     return gross - gross * 125 // 10000
 
 
-def remember_event(event):
+def track_event(event):
     mint = event["mint"]
-    coin = coins.setdefault(
+    coin = market.setdefault(
         mint,
         {
-            "created_slot": event["slot"],
+            "born": event["slot"],
             "creator": event.get("creator"),
-            "initial_price": 0.0,
+            "first_price": 0.0,
             "peak_price": 0.0,
             "trades": deque(),
         },
     )
     if event["event"] == "CreateEvent":
-        coin["created_slot"] = event["slot"]
+        coin["born"] = event["slot"]
         coin["creator"] = event.get("creator")
-        coin["initial_price"] = int(event["virtual_quote_reserves"]) / int(
+        coin["first_price"] = int(event["virtual_quote_reserves"]) / int(
             event["virtual_token_reserves"]
         )
     elif event["event"] == "TradeEvent":
-        trade_price = int(event["virtual_quote_reserves"]) / int(
-            event["virtual_token_reserves"]
-        )
-        coin["peak_price"] = max(coin["peak_price"], trade_price)
+        px = int(event["virtual_quote_reserves"]) / int(event["virtual_token_reserves"])
+        coin["peak_price"] = max(coin["peak_price"], px)
         coin["trades"].append(
-            (
-                event["slot"],
-                bool(event["is_buy"]),
-                int(event["quote_amount"]),
-                event["user"],
-                trade_price,
-            )
+            (event["slot"], bool(event["is_buy"]), int(event["quote_amount"]), event["user"], px)
         )
-        cutoff = event["slot"] - 7500
-        while coin["trades"] and coin["trades"][0][0] < cutoff:
+        horizon = event["slot"] - HISTORY_WINDOW
+        while coin["trades"] and coin["trades"][0][0] < horizon:
             coin["trades"].popleft()
 
 
-def record_fills(state, batch):
-    global loss_streak, cooldown_until
+def apply_fills(state, batch):
+    global loss_run, rest_until
     for fill in batch["fills"]:
         if fill["status"] != "filled":
             continue
         mint = fill["mint"]
         quote = int(fill["quote_lamports"])
-        tx = int(fill["tx_fee_lamports"])
+        fee = int(fill["tx_fee_lamports"])
         if fill["side"] == "buy":
-            meta = position_meta.setdefault(
-                mint, {"entry_slot": fill["slot"], "cost": 0, "peak_value": 0, "sold": 0}
+            meta = open_meta.setdefault(
+                mint,
+                {"since": fill["slot"], "cost": 0, "peak": 0, "banked": 0, "partial": False},
             )
-            meta["cost"] += quote + tx
+            meta["cost"] += quote + fee
+            continue
+        meta = open_meta.get(mint)
+        if meta is not None:
+            meta["banked"] += quote - fee
+        if mint in state.positions or meta is None:
+            continue
+        pnl = meta["banked"] - meta["cost"]
+        finished[mint] = pnl
+        if pnl < 0:
+            loss_run += 1
+            if loss_run >= 4:
+                rest_until = batch["slot"] + COOLDOWN_SLOTS
+                loss_run = 0
         else:
-            meta = position_meta.get(mint)
-            if meta is not None:
-                meta["sold"] += quote - tx
-            if mint not in state.positions and meta is not None:
-                pnl = meta["sold"] - meta["cost"]
-                closed_pnl[mint] = pnl
-                if pnl < 0:
-                    loss_streak += 1
-                    if loss_streak >= 4:
-                        cooldown_until = batch["slot"] + 375
-                        loss_streak = 0
-                else:
-                    loss_streak = 0
-                del position_meta[mint]
+            loss_run = 0
+        del open_meta[mint]
 
 
-def equity_estimate(state):
+def equity_now(state):
     total = state.cash
     for mint, holding in state.positions.items():
+        value = net_sell_quote(state, mint, holding.token_amount)
         curve = state.curves.get(mint)
-        value = sell_value(state, mint, holding.token_amount)
         if curve is not None:
             value = min(value, curve.real_quote_reserves)
         total += value
     return total
 
 
-def sellable_amount(state, mint, desired_tokens):
+def payable_tokens(state, mint, wanted):
     """Cap a sell at what the real quote reserve can actually pay."""
     curve = state.curves.get(mint)
-    if curve is None or desired_tokens <= 0:
+    if curve is None or wanted <= 0:
         return 0
-    gross = desired_tokens * curve.virtual_quote_reserves // (
-        curve.virtual_token_reserves + desired_tokens
-    )
+    gross = wanted * curve.virtual_quote_reserves // (curve.virtual_token_reserves + wanted)
     if gross <= curve.real_quote_reserves:
-        return desired_tokens
+        return wanted
     if curve.real_quote_reserves <= 2 * state.tx_fee_lamports():
         return 0
-    target_gross = curve.real_quote_reserves * 9 // 10
-    if target_gross >= curve.virtual_quote_reserves:
-        return desired_tokens
-    amount = target_gross * curve.virtual_token_reserves // (
-        curve.virtual_quote_reserves - target_gross
-    )
-    return min(desired_tokens, amount)
+    target = curve.real_quote_reserves * 9 // 10
+    if target >= curve.virtual_quote_reserves:
+        return wanted
+    amount = target * curve.virtual_token_reserves // (curve.virtual_quote_reserves - target)
+    return min(wanted, amount)
+
+
+def sell_order(mint, tokens):
+    return {
+        "side": "sell",
+        "mint": mint,
+        "token_amount": tokens,
+        "max_slippage_bps": 10000,
+    }
 
 
 def exit_orders(state, batch):
     orders = []
-    pending_mints = {p.order["mint"] for p in state.pending.values()}
+    busy = {p.order["mint"] for p in state.pending.values()}
     for mint, holding in sorted(state.positions.items()):
-        if mint in pending_mints:
+        if mint in busy:
             continue
-        meta = position_meta.setdefault(
+        meta = open_meta.setdefault(
             mint,
             {
-                "entry_slot": batch["slot"],
+                "since": batch["slot"],
                 "cost": holding.cost_lamports,
-                "peak_value": 0,
-                "sold": 0,
-                "partial_done": False,
+                "peak": 0,
+                "banked": 0,
+                "partial": False,
             },
         )
-        remaining_value = sell_value(state, mint, holding.token_amount)
-        if remaining_value <= state.tx_fee_lamports():
+        remaining = net_sell_quote(state, mint, holding.token_amount)
+        if remaining <= state.tx_fee_lamports():
             continue
-        value = remaining_value + meta["sold"]
-        meta["peak_value"] = max(meta["peak_value"], value)
-        age = batch["slot"] - meta["entry_slot"]
+        value = remaining + meta["banked"]
+        meta["peak"] = max(meta["peak"], value)
+        held = batch["slot"] - meta["since"]
 
-        if not meta.get("partial_done") and value >= meta["cost"] * 1.60:
-            # Final revision (QC): a drained reserve can make the sellable
-            # amount zero; a zero-amount order crashes the run, so only
-            # emit the partial sell when it can actually pay out.
-            amount = sellable_amount(state, mint, max(1, holding.token_amount // 2))
-            if amount > 0:
-                meta["partial_done"] = True
-                orders.append(
-                    {
-                        "side": "sell",
-                        "mint": mint,
-                        "token_amount": amount,
-                        "max_slippage_bps": 10000,
-                    }
-                )
-                continue
+        if not meta["partial"] and value >= meta["cost"] * PARTIAL_AT:
+            half = payable_tokens(state, mint, max(1, holding.token_amount // 2))
+            if half > 0:
+                meta["partial"] = True
+                orders.append(sell_order(mint, half))
+            continue
 
-        if meta.get("partial_done"):
-            should_exit = value <= meta["peak_value"] * 0.70 or age >= MAX_HOLD_SLOTS
+        if meta["partial"]:
+            leave = value <= meta["peak"] * PARTIAL_KEEP or held >= MAX_HOLD_SLOTS
         else:
-            should_exit = (
+            leave = (
                 value <= meta["cost"] * STOP_RATIO
-                or (age >= 300 and meta["peak_value"] < meta["cost"] * 1.08)
-                or (
-                    meta["peak_value"] >= meta["cost"] * TRAIL_ACTIVATE
-                    and value <= meta["peak_value"] * TRAIL_RATIO
-                )
-                or (age >= SOFT_TIME_STOP_SLOTS and meta["peak_value"] < meta["cost"] * 1.20)
-                or age >= MAX_HOLD_SLOTS
+                or (held >= 300 and meta["peak"] < meta["cost"] * 1.08)
+                or (meta["peak"] >= meta["cost"] * TRAIL_ARM and value <= meta["peak"] * TRAIL_KEEP)
+                or (held >= SOFT_STOP_SLOTS and meta["peak"] < meta["cost"] * 1.20)
+                or held >= MAX_HOLD_SLOTS
             )
-        if should_exit:
-            amount = sellable_amount(state, mint, holding.token_amount)
-            if amount <= 0:
-                continue
-            orders.append(
-                {
-                    "side": "sell",
-                    "mint": mint,
-                    "token_amount": amount,
-                    "max_slippage_bps": 10000,
-                }
-            )
+        if leave:
+            amount = payable_tokens(state, mint, holding.token_amount)
+            if amount > 0:
+                orders.append(sell_order(mint, amount))
     return orders
 
 
-def window_stats(trades, slot, window):
-    recent = [t for t in trades if t[0] > slot - window]
-    buy_sol = sum(t[2] for t in recent if t[1])
-    sell_sol = sum(t[2] for t in recent if not t[1])
+def flow_window(trades, slot):
+    recent = [t for t in trades if t[0] > slot - FLOW_WINDOW]
+    bought = sum(t[2] for t in recent if t[1])
+    sold = sum(t[2] for t in recent if not t[1])
     buyers = {t[3] for t in recent if t[1]}
-    momentum = recent[-1][4] / recent[0][4] if recent and recent[0][4] > 0 else 1.0
-    return buy_sol, sell_sol, buyers, momentum
+    drift = recent[-1][4] / recent[0][4] if recent and recent[0][4] > 0 else 1.0
+    return bought, sold, buyers, drift
 
 
-def candidate(state, mint, slot):
-    """Return (score, kind, target_stake) or None."""
-    coin = coins.get(mint)
+def assess(state, mint, slot):
+    """Return (score, kind, stake) for an entry candidate, else None."""
+    coin = market.get(mint)
     curve = state.curves.get(mint)
-    if coin is None or curve is None or curve.complete or mint in entered:
+    if coin is None or curve is None or curve.complete or mint in tried:
         return None
-    if coin["initial_price"] <= 0 or coin["peak_price"] <= 0:
+    if coin["first_price"] <= 0 or coin["peak_price"] <= 0:
         return None
-    age = slot - coin["created_slot"]
-    price = curve_price(curve)
+    age = slot - coin["born"]
+    price = spot_price(curve)
     trades = list(coin["trades"])
     if not trades:
         return None
 
-    # Core: older coin, sustained and broad buyer flow, not in a deep drawdown
-    # from its peak and not already vertical over the last 2250 slots.
-    if age >= 7500 and 10 * SOL <= curve.real_quote_reserves <= 60 * SOL:
-        buy_sol, sell_sol, buyers, momentum = window_stats(trades, slot, 2250)
-        sell_share = sell_sol / (buy_sol + sell_sol) if buy_sol + sell_sol else 1.0
-        drawdown = price / coin["peak_price"]
+    # Core: mature coin, broad buyer flow, shallow drawdown, calm drift.
+    if age >= CORE_MIN_AGE and CORE_MIN_RESERVE <= curve.real_quote_reserves <= CORE_MAX_RESERVE:
+        bought, sold, buyers, drift = flow_window(trades, slot)
+        sell_share = sold / (bought + sold) if bought + sold else 1.0
         if (
             len(buyers) >= 20
-            and buy_sol > sell_sol
+            and bought > sold
             and sell_share < 0.45
-            and drawdown >= 0.70
-            and 1.0 <= momentum <= 1.25
+            and price / coin["peak_price"] >= 0.70
+            and 1.0 <= drift <= 1.25
         ):
-            score = 100.0 + min(len(buyers), 60) + (buy_sol - sell_sol) / SOL
-            return score, "core", CORE_STAKE
+            return 100.0 + min(len(buyers), 60) + (bought - sold) / LAMPORTS, "core", CORE_STAKE
 
-    # Filler: small early trade, only for the distinct-mint guardrail.
-    if age < 0 or age > MAX_ENTRY_AGE_SLOTS:
+    # Filler: tiny early trade kept only for the distinct-mint guardrail.
+    if age < 0 or age > FILLER_MAX_AGE:
         return None
-    if not MIN_REAL_RESERVE <= curve.real_quote_reserves <= MAX_REAL_RESERVE:
+    if not FILLER_MIN_RESERVE <= curve.real_quote_reserves <= FILLER_MAX_RESERVE:
         return None
-    multiple = price / coin["initial_price"]
-    if multiple < 1.05 or multiple > MAX_ENTRY_MULTIPLE:
+    multiple = price / coin["first_price"]
+    if multiple < 1.05 or multiple > 1.65:
         return None
-    buy_sol = sum(t[2] for t in trades if t[1])
-    sell_sol = sum(t[2] for t in trades if not t[1])
-    if buy_sol <= 0 or sell_sol / (buy_sol + sell_sol) > MAX_SELL_SHARE:
+    bought = sum(t[2] for t in trades if t[1])
+    sold = sum(t[2] for t in trades if not t[1])
+    if bought <= 0 or sold / (bought + sold) > 0.08:
         return None
     creator = coin["creator"]
     if any(not t[1] and t[3] == creator for t in trades):
         return None
-    buyers = {}
+    per_buyer = {}
     for trade in trades:
         if trade[1]:
-            buyers[trade[3]] = buyers.get(trade[3], 0) + trade[2]
-    if len(buyers) < 2 and not (age == 0 and curve.real_quote_reserves >= 4 * SOL):
+            per_buyer[trade[3]] = per_buyer.get(trade[3], 0) + trade[2]
+    if len(per_buyer) < 2 and not (age == 0 and curve.real_quote_reserves >= 4 * LAMPORTS):
         return None
-    top_buyer_share = max(buyers.values()) / buy_sol if buyers else 1.0
-    score = min(len(buyers), 5) * 2.0
+    top_share = max(per_buyer.values()) / bought if per_buyer else 1.0
+    score = min(len(per_buyer), 5) * 2.0
     score += 3.0 if age == 0 else max(0.0, 2.0 - age * 0.2)
-    score += 2.0 if 3 * SOL <= curve.real_quote_reserves <= 8 * SOL else 0.5
+    score += 2.0 if 3 * LAMPORTS <= curve.real_quote_reserves <= 8 * LAMPORTS else 0.5
     score += 2.0 if 1.10 <= multiple <= 1.60 else 0.0
-    score += 1.5 if top_buyer_share < 0.80 else 0.0
+    score += 1.5 if top_share < 0.80 else 0.0
     return score, "filler", FILLER_STAKE
 
 
 def on_batch(state, batch):
     for event in batch["events"]:
-        remember_event(event)
-    record_fills(state, batch)
+        track_event(event)
+    apply_fills(state, batch)
 
     orders = exit_orders(state, batch)
-    if batch["slot"] <= cooldown_until:
+    if batch["slot"] <= rest_until:
         return orders
     capital = int(state.hello["capital"]["lamports"])
-    if equity_estimate(state) <= capital - MAX_TOTAL_LOSS:
+    if equity_now(state) <= capital - LOSS_BUDGET:
         return orders
 
     caps = state.hello["caps"]
-    slots = caps["max_open_positions"] - state.committed_position_count()
-    free = state.free_cash_lamports()
-    tx = state.tx_fee_lamports()
-    candidates = []
+    free_slots = caps["max_open_positions"] - state.committed_position_count()
+    cash = state.free_cash_lamports()
+    fee = state.tx_fee_lamports()
+    ranked = []
     seen = set()
     for event in batch["events"]:
         mint = event["mint"]
         if mint in seen:
             continue
         seen.add(mint)
-        found = candidate(state, mint, batch["slot"])
+        found = assess(state, mint, batch["slot"])
         if found is not None:
-            score, kind, stake = found
-            candidates.append((score, mint, kind, stake))
-    candidates.sort(reverse=True)
+            ranked.append((found[0], mint, found[1], found[2]))
+    ranked.sort(reverse=True)
 
     committed = state.committed_position_count()
-    guardrail_progress = len(closed_pnl) + committed
-    for _, mint, kind, stake in candidates:
-        if slots <= 0 or len(orders) >= caps["max_orders_per_batch"]:
+    progress = len(finished) + committed
+    for _score, mint, kind, stake in ranked:
+        if free_slots <= 0 or len(orders) >= caps["max_orders_per_batch"]:
             break
-        if kind == "filler" and (guardrail_progress >= 22 or committed >= 3):
+        if kind == "filler" and (progress >= GUARDRAIL_TARGET or committed >= FILLER_COMMIT_CAP):
             continue
         amount = min(stake, state.max_buy_lamports(mint) * 95 // 100)
-        if amount < MIN_STAKE or free < amount + tx:
+        if amount < MIN_STAKE or cash < amount + fee:
             continue
         orders.append(
             {"side": "buy", "mint": mint, "quote_lamports": amount, "max_slippage_bps": 700}
         )
-        entered.add(mint)
-        free -= amount + tx
-        slots -= 1
+        tried.add(mint)
+        cash -= amount + fee
+        free_slots -= 1
         committed += 1
-        guardrail_progress += 1
+        progress += 1
     return orders
 
 
